@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "@capacitor/cli": "^8.0.2",
+    "@capacitor/core": "^8.0.2",
+    "pdf2pic": "^3.2.0",
+    "pdfjs-dist": "^5.4.449",
+    "pdfjs-dist-legacy": "^1.0.1"
+  }
+}
