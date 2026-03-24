@@ -74,6 +74,16 @@ const AUTO_FIXED_RULES = {
     summary: 'Maps every epub:type value to its required DPUB-ARIA role attribute (toc→doc-toc, chapter→doc-chapter, etc.).',
     file: 'nav.xhtml / page XHTML files',
     patch: `<!-- Before -->\n<nav epub:type="toc">\n<section epub:type="chapter">\n\n<!-- After -->\n<nav epub:type="toc" role="doc-toc">\n<section epub:type="chapter" role="doc-chapter">`
+  },
+  'aria-roles': {
+    summary: 'Replaces invalid role="doc-landmarks" with role="navigation" on landmarks nav and adds a label when missing.',
+    file: 'nav.xhtml',
+    patch: `<!-- Before -->\n<nav epub:type="landmarks" role="doc-landmarks">\n\n<!-- After -->\n<nav epub:type="landmarks" role="navigation" aria-label="Landmarks">`
+  },
+  'epub-pagelist-broken': {
+    summary: 'Repairs malformed page-list links so they target valid XHTML files (e.g. page-0010xhtml → page-0010.xhtml).',
+    file: 'nav.xhtml',
+    patch: `<!-- Before -->\n<a href="page-0010xhtml">10</a>\n\n<!-- After -->\n<a href="page-0010.xhtml">10</a>`
   }
 };
 
@@ -162,15 +172,52 @@ const AccessibilityWizard = () => {
   const [codeRepairDrafts, setCodeRepairDrafts] = useState([]);
 
   // --- Computed ---
-  // Show ALL images with no alt text — both Ace-flagged violations AND decorative images
-  // that have role="presentation"/aria-hidden (Ace doesn't flag those but they still need
-  // an explicit alt="" to avoid N/A showing in the report).
+  // Show only images that are currently part of Ace "image-alt" violations.
+  // `report.data.images` is an image inventory and may include non-violations.
   const altViolations = useMemo(() => {
     const images = report?.data?.images || [];
-    return images.filter(
-      (img) => img?.src && (!img.alt || String(img.alt).trim().length === 0)
+    const imageAltIssues = (allViolations || []).filter((v) => v?.title === 'image-alt');
+    if (imageAltIssues.length === 0) return [];
+
+    const bySrc = new Map(
+      images
+        .filter((img) => img?.src)
+        .map((img) => [String(img.src), img])
     );
-  }, [report]);
+    const byHtml = new Map(
+      images
+        .filter((img) => img?.html)
+        .map((img) => [String(img.html), img])
+    );
+
+    const out = [];
+    const seen = new Set();
+
+    for (const issue of imageAltIssues) {
+      const issueHtml = String(issue?.offendingSnippet || '');
+      const issuePath = String(issue?.filePath || '').replace(/^\/+/, '');
+      let matched = null;
+
+      if (issueHtml && byHtml.has(issueHtml)) {
+        matched = byHtml.get(issueHtml);
+      } else if (issuePath && bySrc.has(issuePath)) {
+        matched = bySrc.get(issuePath);
+      } else if (issueHtml) {
+        matched = images.find((img) => {
+          const src = String(img?.src || '');
+          const base = src.split('/').pop();
+          return !!base && issueHtml.includes(base);
+        }) || null;
+      }
+
+      if (matched?.src && !seen.has(matched.src)) {
+        seen.add(matched.src);
+        out.push(matched);
+      }
+    }
+
+    return out;
+  }, [report, allViolations]);
 
   // Subset that are truly decorative (role=presentation/none) — no descriptive text needed.
   // FXL EPUB pages use SVG <image> which Ace reports with role=null; those are NOT decorative
@@ -184,15 +231,50 @@ const AccessibilityWizard = () => {
     );
   }, [altViolations]);
 
-  // FXL SVG page images are identified by having no role AND being inside an SVG context
-  // (Ace reports them with role: null). RemedyEngine will fix these automatically.
+  // FXL SVG page images are identified by true SVG markup from Ace (`<image ...>`),
+  // not by file extension alone. RemedyEngine auto-fixes these on Save.
   const svgPageImages = useMemo(() => {
     return new Set(
       altViolations
-        .filter((img) => !img.role && img.src && /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(img.src))
+        .filter((img) => {
+          if (img?.role) return false;
+          const html = String(img?.html || '').toLowerCase();
+          // Real SVG image node from Ace snippet.
+          const isSvgImageElement = html.includes('<image ');
+          // Guard: plain HTML <img> is not an SVG page image.
+          const isHtmlImg = html.includes('<img ');
+          return isSvgImageElement && !isHtmlImg;
+        })
         .map((img) => img.src)
     );
   }, [altViolations]);
+
+  // Some fixed-layout EPUBs use HTML <img> as full-page canvases (not SVG <image>).
+  // Treat these as auto-handled page images as well.
+  const fxlPageCanvasImages = useMemo(() => {
+    return new Set(
+      altViolations
+        .filter((img) => {
+          const html = String(img?.html || '').toLowerCase();
+          if (!html.includes('<img ')) return false;
+          const cls = String(html.match(/class="([^"]+)"/i)?.[1] || '').toLowerCase();
+          const src = String(img?.src || '').toLowerCase();
+          const looksLikeFxlCanvasClass = /\bbi\b/.test(cls);
+          const looksLikeFxlPageAsset = /\/images\/(bg\d+|cover\d*)\.(png|jpg|jpeg|webp|gif|svg)$/i.test(src);
+          return looksLikeFxlCanvasClass || looksLikeFxlPageAsset;
+        })
+        .map((img) => img.src)
+    );
+  }, [altViolations]);
+
+  const normalizeImageSrc = (value) =>
+    String(value || '')
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\.\/)+/, '')
+      .replace(/^\.\//, '')
+      .replace(/^OPS\//i, '')
+      .replace(/^OEBPS\//i, '')
+      .toLowerCase();
 
   const parsedHeadings = useMemo(
     () => parseHeadingsFromAceHtml(report?.outlines?.headings),
@@ -442,8 +524,23 @@ const AccessibilityWizard = () => {
     setLoadingFix(true);
     try {
       const imageAltUpdates = {};
+      const autoHandledNormalized = new Set([
+        ...Array.from(decorativeImages),
+        ...Array.from(svgPageImages),
+        ...Array.from(fxlPageCanvasImages)
+      ].map((s) => normalizeImageSrc(s)));
+      const autoHandledBasenames = new Set(
+        Array.from(autoHandledNormalized).map((s) => s.split('/').pop()).filter(Boolean)
+      );
       for (const [src, alt] of Object.entries(imageAltDrafts)) {
-        if (src && typeof alt === 'string') imageAltUpdates[src] = alt;
+        if (!src || typeof alt !== 'string') continue;
+        // Do not write custom alt text for auto-handled fixed-layout/decorative cases.
+        const normSrc = normalizeImageSrc(src);
+        const base = normSrc.split('/').pop();
+        const isAutoHandledImage = autoHandledNormalized.has(normSrc)
+          || (!!base && autoHandledBasenames.has(base));
+        if (isAutoHandledImage) continue;
+        imageAltUpdates[src] = alt;
       }
       const headingLevelUpdates = showHeadingSection
         ? headingLevelDraftsReady.map((h) => Number(h.nextLevel))
@@ -453,6 +550,9 @@ const AccessibilityWizard = () => {
         imageAltUpdates,
         headingLevelUpdates,
         approvedCodeRepairs: codeRepairDrafts
+          // Rules marked "Auto-fixed on Save" are handled by backend global fixes first.
+          // Do not also submit AI snippet patches for the same rules.
+          .filter((c) => !AUTO_FIXED_RULES[c.title])
           .filter((c) => c.approved && c.fixedSnippet && c.offendingSnippet)
           .map((c) => ({
             violationId: c.violationId,
@@ -462,7 +562,11 @@ const AccessibilityWizard = () => {
           }))
       };
 
-      const response = await api.post(`/accessibility/${jobId}/remediate`, payload);
+      const response = await api.post(
+        `/accessibility/${jobId}/remediate`,
+        payload,
+        { timeout: 600000 }
+      ); // Ace can take several minutes on large/problematic EPUBs
       const data = response.data?.data || response.data;
 
       applyReportData(data, data.report);
@@ -472,7 +576,13 @@ const AccessibilityWizard = () => {
       setRevalidateFailed(failed);
       setRevalidateError(failed ? (data.revalidateError || 'Re-validation failed.') : '');
     } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Failed to apply fixes.');
+      const message = err.response?.data?.error || err.message || 'Failed to apply fixes.';
+      const isTimeout = err.code === 'ECONNABORTED' || String(message).toLowerCase().includes('timeout');
+      setError(
+        isTimeout
+          ? 'Save/Re-validate timed out in the browser. Your fixes may still be applied. Please click "Run check again" to continue re-validation.'
+          : message
+      );
     } finally {
       setLoadingFix(false);
     }
@@ -484,12 +594,18 @@ const AccessibilityWizard = () => {
     setRevalidateError('');
     setLoadingRecheck(true);
     try {
-      const response = await api.post(`/accessibility/${jobId}/recheck`);
+      const response = await api.post(`/accessibility/${jobId}/recheck`, {}, { timeout: 600000 });
       const data = response.data?.data || response.data;
       applyReportData(data, data.report);
       setRevalidateFailed(false);
     } catch (err) {
-      setRevalidateError(err.response?.data?.error || err.message || 'Re-check failed.');
+      const message = err.response?.data?.error || err.message || 'Re-check failed.';
+      const isTimeout = err.code === 'ECONNABORTED' || String(message).toLowerCase().includes('timeout');
+      setRevalidateError(
+        isTimeout
+          ? 'Re-check is taking too long. Please try again; if it repeats, the EPUB likely has a content file that Ace cannot process in time.'
+          : message
+      );
     } finally {
       setLoadingRecheck(false);
     }
@@ -636,8 +752,9 @@ const AccessibilityWizard = () => {
                       const src = img.src;
                       const isDecorative = decorativeImages.has(src);
                       const isSvgPage = !isDecorative && svgPageImages.has(src);
+                      const isFxlCanvasPage = !isDecorative && !isSvgPage && fxlPageCanvasImages.has(src);
                       const draft = imageAltDrafts[src] ?? '';
-                      const isAutoFixed = isDecorative || isSvgPage;
+                      const isAutoFixed = isDecorative || isSvgPage || isFxlCanvasPage;
                       return (
                         <div key={src} className={`aw-alt-card${isAutoFixed ? ' aw-alt-card-decorative' : ''}`}>
                           <img className="aw-alt-thumb" src={imageUrl(src)} alt="" />
@@ -646,6 +763,9 @@ const AccessibilityWizard = () => {
                               {src.split('/').pop()}
                               {isSvgPage && (
                                 <span className="aw-alt-decorative-badge">⚙ FXL Page SVG — auto role=&quot;img&quot; on Save</span>
+                              )}
+                              {isFxlCanvasPage && (
+                                <span className="aw-alt-decorative-badge">⚙ FXL Page Image — auto handled on Save</span>
                               )}
                               {isDecorative && (
                                 <span className="aw-alt-decorative-badge">⚙ Decorative — auto alt=&quot;&quot; on Save</span>
@@ -657,6 +777,11 @@ const AccessibilityWizard = () => {
                                 the <code>alt</code> attribute — the engine will automatically add{' '}
                                 <code>role=&quot;img&quot;</code> and <code>aria-label=&quot;Page N&quot;</code>{' '}
                                 to the SVG wrapper so screen readers can announce the page.
+                              </div>
+                            ) : isFxlCanvasPage ? (
+                              <div className="aw-alt-decorative-note">
+                                This is a Fixed Layout page canvas image. It is treated as page-level artwork and
+                                auto-handled on Save, so custom alt text is not required here.
                               </div>
                             ) : isDecorative ? (
                               <div className="aw-alt-decorative-note">

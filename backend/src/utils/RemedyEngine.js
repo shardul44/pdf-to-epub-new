@@ -56,7 +56,8 @@ export class RemedyEngine {
       if (!lower.endsWith('.xhtml') && !lower.endsWith('.html')) continue;
 
       const raw = zip.readAsText(entry.entryName);
-      const fixed = this._fixXhtmlDocument(raw, {
+      const normalizedRaw = this._stripMalformedBomEntity(raw);
+      const fixed = this._fixXhtmlDocument(normalizedRaw, {
         lang: inferredLanguage
       });
 
@@ -234,6 +235,7 @@ export class RemedyEngine {
     // Full epub:type → DPUB-ARIA role mapping (covers epub-type-has-matching-role / epub-type-has-matching-dpub-role)
     const epubTypeDpubRoleMap = {
       'toc':            'doc-toc',
+      'page-list':      'doc-pagelist',
       'directory':      'directory',
       'landmarks':      'doc-landmarks',
       'loi':            'doc-loi',
@@ -268,14 +270,18 @@ export class RemedyEngine {
       'subtitle':       'doc-subtitle',
     };
 
-    for (const [epubType, dpubRole] of Object.entries(epubTypeDpubRoleMap)) {
-      $(`[epub\\:type="${epubType}"]`).each((_, el) => {
-        const node = $(el);
-        if (!node.attr('role')) {
-          node.attr('role', dpubRole);
-        }
-      });
-    }
+    // Map epub:type tokens to DPUB roles.
+    // Use token parsing (not exact selector only) so values like
+    // epub:type="chapter bodymatter" are also handled.
+    $('[epub\\:type]').each((_, el) => {
+      const node = $(el);
+      if (node.attr('role')) return;
+      const epubTypeRaw = String(node.attr('epub:type') || '').trim().toLowerCase();
+      if (!epubTypeRaw) return;
+      const tokens = epubTypeRaw.split(/\s+/).filter(Boolean);
+      const mappedRole = tokens.map((t) => epubTypeDpubRoleMap[t]).find(Boolean);
+      if (mappedRole) node.attr('role', mappedRole);
+    });
 
     // Ensure decorative HTML images (role="presentation" or aria-hidden) have explicit alt=""
     // so Ace reports "" instead of N/A and screen readers skip them cleanly.
@@ -322,6 +328,31 @@ export class RemedyEngine {
       const style = String(node.attr('style') || '').toLowerCase();
       const isScrollable = /overflow(?:-x|-y)?\s*:\s*(auto|scroll)/.test(style);
       if (isScrollable) node.attr('tabindex', '0');
+    });
+
+    // Landmark nav compatibility:
+    // Some Ace/axe versions flag role="doc-landmarks" as invalid under aria-roles.
+    // Keep epub:type="landmarks" semantics, but use valid ARIA role navigation.
+    $('nav[epub\\:type~="landmarks"]').each((_, el) => {
+      const node = $(el);
+      const role = String(node.attr('role') || '').trim().toLowerCase();
+      if (role === 'doc-landmarks') {
+        node.attr('role', 'navigation');
+      }
+      const hasLabel = String(node.attr('aria-label') || '').trim()
+        || String(node.attr('aria-labelledby') || '').trim()
+        || String(node.attr('title') || '').trim();
+      if (!hasLabel) node.attr('aria-label', 'Landmarks');
+    });
+
+    // Fix broken page-list hrefs such as "page-0010xhtml" -> "page-0010.xhtml".
+    $('nav[epub\\:type~="page-list"] a[href]').each((_, el) => {
+      const node = $(el);
+      const href = String(node.attr('href') || '').trim();
+      if (!href) return;
+      if (/page-\d+xhtml$/i.test(href)) {
+        node.attr('href', href.replace(/xhtml$/i, '.xhtml'));
+      }
     });
 
     // Landmark normalization:
@@ -470,6 +501,14 @@ export class RemedyEngine {
     return $.xml();
   }
 
+  _stripMalformedBomEntity(raw) {
+    if (!raw) return raw;
+    // Some EPUBs contain a literal "&#xfeff;" before the XML declaration.
+    // This is not a valid XML prolog prefix and can cause Ace to hang/timeout
+    // on otherwise-empty placeholder pages (for example, blank.xhtml).
+    return String(raw).replace(/^\s*(?:\uFEFF|&#xfeff;|&#xFEFF;)\s*/i, '');
+  }
+
   _fixXhtmlImageAlt(raw, imageAltUpdatesClean, updateBasenames) {
     if (!raw) return raw;
     const $ = cheerio.load(raw, { xmlMode: true });
@@ -503,6 +542,13 @@ export class RemedyEngine {
         matchedKey = Object.keys(imageAltUpdatesClean).find((k) => path.posix.basename(normSrc(k)) === base) || null;
       }
       if (!matchedKey) return;
+
+      // Safety guard: do not inject custom alt into fixed-layout page-canvas images.
+      // These are page backgrounds/artboards (e.g. cover1.jpg, bg10.jpg with class "bi").
+      const cls = String(node.attr('class') || '').toLowerCase();
+      const looksLikeFxlCanvasClass = /\bbi\b/.test(cls);
+      const looksLikeFxlPageAsset = /\/(?:images|image)\/(bg\d+|cover\d*)\.(png|jpg|jpeg|webp|gif|svg)$/i.test(srcNorm);
+      if (looksLikeFxlCanvasClass || looksLikeFxlPageAsset) return;
 
       const currentAlt = node.attr('alt');
       const shouldUpdate = !currentAlt || String(currentAlt).trim().length === 0;
